@@ -36,25 +36,24 @@ function flyTo(world, stop, maxSeconds, mission) {
   let steps = 0;
   const maxSteps = Math.floor(maxSeconds / SAMPLE);
   while (steps < maxSteps && !stop(state) && !state.over && !state.won) {
-    const next = world.nextRing();
-    let ctl;
-    if (state.onGround) {
-      ctl = autopilot(state, 0, 800, 240);
-    } else if (next) {
-      ctl = autopilot(state, next.x, next.y, 240);
-    } else {
-      // Final approach: line up on the strip and descend on a gentle glide.
-      // The slope is shallow enough that the descent rate stays under the
-      // 900 ft/min touchdown limit, and the bias flares out near the ground.
-      const distToStrip = 11800 - state.s;
-      const targetAlt = Math.max(0, distToStrip * 0.18);
-      const glideBias = -0.08 - 0.12 * Math.max(0, Math.min(1, state.altitude / 60));
-      ctl = autopilot(state, 0, targetAlt, 140, glideBias, 60);
-    }
-    world.step(SAMPLE, ctl, false);
+    world.step(SAMPLE, autopilotControl(state), false);
     steps += 1;
   }
   return { screen: SCREEN_PLAY, best: state.score };
+}
+
+// One autopilot control tick for the live game (?auto=1): the same steering
+// the screenshot scenes use, so a headless run lands the same way a staged
+// screenshot flies.
+export function autopilotControl(state) {
+  const next = state.rings.find((r) => !r.hit && r.s > state.s);
+  if (state.onGround) return autopilot(state, 0, 800, 240);
+  if (next) return autopilot(state, next.x, next.y, 240);
+  // Final approach: line up on the strip and descend on a gentle glide.
+  const distToStrip = 11800 - state.s;
+  const targetAlt = Math.max(0, distToStrip * 0.18);
+  const glideBias = -0.08 - 0.12 * Math.max(0, Math.min(1, state.altitude / 60));
+  return autopilot(state, 0, targetAlt, 140, glideBias, 60);
 }
 
 /**
@@ -65,6 +64,8 @@ function flyTo(world, stop, maxSeconds, mission) {
 export function stageShot(name, world) {
   if (name === 'play') {
     world.reset();
+    // Stop 420 m short of the third ring, lined up on it with the score
+    // flash from the second ring still fresh (it lasts 3.5 s now).
     const target = world.state.rings[2];
     return flyTo(world, (s) => s.s > target.s - 420, 400, world.state.mission);
   }

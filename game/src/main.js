@@ -10,12 +10,18 @@ import { createWorld, EVENT_RING, EVENT_NEAR, EVENT_OVER, EVENT_WIN, EVENT_TOUCH
 import { createInput, ACTION_CONFIRM, ACTION_PAUSE, ACTION_MUTE, ACTION_RESTART } from './input.js';
 import { createAudio } from './audio.js';
 import { createRenderer } from './render.js';
-import { stageShot } from './shots.js';
+import { stageShot, autopilotControl } from './shots.js';
 
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
+
+// ?auto=1 flies the sortie hands-off with the screenshot autopilot and runs
+// several physics steps a frame, so a headless run can verify a full mission
+// lands in seconds. window.__gameState reports the live state for that test.
+const autoMode = params.get('auto') === '1';
+const AUTO_STEPS_PER_FRAME = 5;
 const missionParam = Number.parseInt(params.get('mission') ?? '', 10);
 const startMission = Number.isInteger(missionParam) && missionParam >= 0 && missionParam < MISSIONS.length ? missionParam : 0;
 
@@ -68,6 +74,25 @@ function runGame() {
   let accumulator = 0;
   let last = performance.now();
   let warnTimer = 0;
+
+  // Headless test hook: the live state, for the ?auto=1 full-mission check.
+  window.__gameState = () => ({
+    screen,
+    mission: world.state.mission.name,
+    score: world.state.score,
+    ringsHit: world.state.ringsHit,
+    rings: world.state.rings.length,
+    fuel: Math.round(world.state.fuel),
+    time: Math.round(world.state.time),
+    won: world.state.won,
+    over: world.state.over,
+    overReason: world.state.overReason,
+    landingBonus: world.state.landingBonus,
+    s: Math.round(world.state.s),
+    altitude: Math.round(world.state.altitude),
+    speed: Math.round(world.state.speed),
+  });
+  if (autoMode) selectedMission = startMission;
 
   function announce(message) {
     status.textContent = message;
@@ -148,7 +173,7 @@ function runGame() {
       return;
     }
     if (screen !== SCREEN_PLAY) return;
-    const events = world.step(STEP, input.controls(), false);
+    const events = world.step(STEP, autoMode ? autopilotControl(world.state) : input.controls(), false);
     if (events & EVENT_RING) {
       audio.chime(true);
       const next = world.nextRing();
@@ -204,6 +229,9 @@ function runGame() {
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
+    // ?auto=1 starts the picked sortie on its own and steps the world several
+    // times a frame, so a headless run finishes a mission in seconds.
+    if (autoMode && screen === SCREEN_TITLE) startGame();
     // Mission select on the title screen (keys 1/2/3).
     if (screen === SCREEN_TITLE) {
       if (window.__missionPick !== undefined && window.__missionPick !== selectedMission) {
@@ -213,6 +241,9 @@ function runGame() {
     while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
       step();
       accumulator -= STEP;
+    }
+    if (autoMode && screen === SCREEN_PLAY) {
+      for (let i = 0; i < AUTO_STEPS_PER_FRAME; i += 1) step();
     }
     if (screen !== SCREEN_TITLE && screen !== SCREEN_PLAY) accumulator = 0;
     renderer.draw(world.state, screen, best, selectedMission, world.nextRing());

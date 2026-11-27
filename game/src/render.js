@@ -20,6 +20,9 @@ export function createRenderer(canvas) {
   let H = 720;
   let particles = [];
   let time = 0;
+  // Per-frame projection constants, set at the top of draw() so project()
+  // does not recompute the same sines and cosines for every point it maps.
+  let projCache = null;
 
   // Clouds are fixed in the world, spread along the course.
   {
@@ -58,22 +61,19 @@ export function createRenderer(canvas) {
   }
 
   // Project a world point to the screen. Returns null when behind the camera.
+  // Uses the per-frame constants draw() sets (same state, same frame).
   function project(state, s, x, yFt) {
-    const headingRad = (state.heading * Math.PI) / 180;
-    const pitchRad = (state.pitch * Math.PI) / 180;
+    const p = projCache;
     const relS = s - state.s;
     const relX = x - state.x;
-    const camH = Math.max(state.altitude * FT_TO_M, 3);
-    const relY = yFt * FT_TO_M - camH;
+    const relY = yFt * FT_TO_M - p.camH;
     // Rotate by heading so the view follows the nose.
-    const fwd = relS * Math.cos(headingRad) + relX * Math.sin(headingRad);
-    const lat = -relS * Math.sin(headingRad) + relX * Math.cos(headingRad);
+    const fwd = relS * p.cosH + relX * p.sinH;
+    const lat = -relS * p.sinH + relX * p.cosH;
     if (fwd < 8) return null;
-    const f = focal();
-    const hy = horizonY(state);
-    const sx = W / 2 + (lat * f) / fwd;
-    const sy = hy - ((relY - fwd * pitchRad) * f) / fwd;
-    return { x: sx, y: sy, depth: fwd, scale: f / fwd };
+    const sx = W / 2 + (lat * p.f) / fwd;
+    const sy = p.hy - ((relY - fwd * p.pitchRad) * p.f) / fwd;
+    return { x: sx, y: sy, depth: fwd, scale: p.f / fwd };
   }
 
   function burst(x, y, colour, count, speed) {
@@ -195,8 +195,12 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  // The ground: horizontal bands, each split into lateral cells coloured by the
-  // terrain function at that depth. The river and the road come out of it.
+  // The ground: a projected world-space grid — each cell is a quad at its
+  // real height, so the patchwork fields, the river and the road converge
+  // toward the horizon instead of lying flat, and the valley sides rise.
+  // The old horizontal bands run underneath as a full-width base (the grid
+  // only spans the valley floor), and the same terrain function colours both,
+  // so there is no seam between them.
   function drawGround(state) {
     const hy = horizonY(state);
     if (hy >= H) return;
@@ -227,6 +231,92 @@ export function createRenderer(canvas) {
         const worldX = state.x + ((midX - W / 2) * depth) / f - state.heading * depth * 0.011;
         ctx.fillStyle = mixHex(groundColour(worldS, worldX, pal), state.mission.sky.low, haze);
         ctx.fillRect(Math.max(0, sx0), y0, Math.min(W, sx1) - Math.max(0, sx0), y1 - y0 + 1);
+      }
+    }
+    // Perspective grid over the valley floor: far rows first so nearer quads
+    // overdraw them. Each corner is projected at its true ground height, so
+    // the fields converge, the river winds in perspective and the valley
+    // sides climb. Rows near the camera use smaller cells: a 250 m cell
+    // right under the nose would cover half the frame as one flat colour.
+    const sStart = Math.max(0, state.s - 300);
+    const sEnd = state.s + 5000;
+    const xMin = -700;
+    const xMax = 700;
+    let s = sEnd;
+    while (s > sStart) {
+      const depth = s - state.s;
+      const sStep = depth < 1500 ? 125 : 250;
+      const xStep = depth < 1500 ? 88 : 175;
+      const s0 = Math.max(sStart, s - sStep);
+      for (let x = xMin; x < xMax; x += xStep) {
+        const x1 = x + xStep;
+        const c00 = project(state, s0, x, groundHeight(s0, x));
+        const c10 = project(state, s, x, groundHeight(s, x));
+        const c11 = project(state, s, x1, groundHeight(s, x1));
+        const c01 = project(state, s0, x1, groundHeight(s0, x1));
+        if (!c00 || !c10 || !c11 || !c01) continue;
+        const top = Math.min(c00.y, c10.y, c11.y, c01.y);
+        const bottom = Math.max(c00.y, c10.y, c11.y, c01.y);
+        if (bottom < hy - 1 || top > H + 1) continue;
+        const cellDepth = (c00.depth + c11.depth) / 2;
+        const haze = Math.min(0.55, cellDepth / 9000);
+        ctx.fillStyle = mixHex(groundColour((s0 + s) / 2, (x + x1) / 2, pal), state.mission.sky.low, haze);
+        ctx.beginPath();
+        ctx.moveTo(c00.x, c00.y);
+        ctx.lineTo(c10.x, c10.y);
+        ctx.lineTo(c11.x, c11.y);
+        ctx.lineTo(c01.x, c01.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+      s = s0;
+    }
+    if (state.mission.id === 'canyon') drawCanyonWalls(state);
+  }
+
+  // Canyon Thread only: vertical rock faces flanking the course, drawn as
+  // projected quads between course rows, so the golden-hour sortie really
+  // flies between walls. Strata bands alternate by row; haze by depth.
+  function drawCanyonWalls(state) {
+    const pal = state.mission.ground;
+    const strata = ['#7a5a38', '#8a6a44', '#5f4630'];
+    for (const side of [-1, 1]) {
+      const wx = side * 680;
+      const sStart = Math.max(0, state.s - 100);
+      const sEnd = state.s + 4000;
+      const sStep = 250;
+      for (let s = sEnd - sStep; s >= sStart; s -= sStep) {
+        const s1 = s + sStep;
+        const base0 = groundHeight(s, wx);
+        const base1 = groundHeight(s1, wx);
+        const top0 = base0 + 1900;
+        const top1 = base1 + 1900;
+        const a = project(state, s, wx, base0);
+        const b = project(state, s1, wx, base1);
+        const c = project(state, s1, wx, top1);
+        const d = project(state, s, wx, top0);
+        if (!a || !b || !c || !d) continue;
+        const top = Math.min(a.y, b.y, c.y, d.y);
+        const bottom = Math.max(a.y, b.y, c.y, d.y);
+        if (bottom < horizonY(state) - 1 || top > H + 1) continue;
+        const depth = (a.depth + c.depth) / 2;
+        const haze = Math.min(0.55, depth / 9000);
+        const band = strata[Math.floor(s / sStep) % strata.length];
+        ctx.fillStyle = mixHex(band, state.mission.sky.low, haze);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.lineTo(c.x, c.y);
+        ctx.lineTo(d.x, d.y);
+        ctx.closePath();
+        ctx.fill();
+        // Sunlit rim along the wall top.
+        ctx.strokeStyle = mixHex('#e8b878', state.mission.sky.low, haze);
+        ctx.lineWidth = Math.max(1, 2.5 * d.scale);
+        ctx.beginPath();
+        ctx.moveTo(d.x, d.y);
+        ctx.lineTo(c.x, c.y);
+        ctx.stroke();
       }
     }
   }
@@ -436,6 +526,26 @@ export function createRenderer(canvas) {
     ctx.moveTo(34, -13);
     ctx.quadraticCurveTo(58, -17, 82, -6);
     ctx.quadraticCurveTo(60, -2, 34, -4);
+    ctx.closePath();
+    ctx.fill();
+    // Canopy glint: a bright streak so the glass reads as glass, not paint.
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(44, -12);
+    ctx.lineTo(66, -8);
+    ctx.stroke();
+    // Engine intake under the nose and a gold tail flash.
+    ctx.fillStyle = '#2c313a';
+    ctx.beginPath();
+    ctx.ellipse(62, 10, 16, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#d9a441';
+    ctx.beginPath();
+    ctx.moveTo(-104, -8);
+    ctx.lineTo(-116, -26);
+    ctx.lineTo(-110, -27);
+    ctx.lineTo(-98, -9);
     ctx.closePath();
     ctx.fill();
     // Panel lines and rivets.
@@ -705,8 +815,19 @@ export function createRenderer(canvas) {
     ctx.save();
     ctx.globalAlpha = Math.min(1, state.messageTime);
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffd34d';
     ctx.font = `bold 26px ${SANS}`;
+    // A dark pill behind the flash text: gold on gold over a ring is unreadable.
+    const w = ctx.measureText(state.message).width + 40;
+    const x = W / 2 - w / 2;
+    const y = H * 0.52 - 31;
+    ctx.fillStyle = 'rgba(8, 14, 26, 0.78)';
+    ctx.strokeStyle = 'rgba(255, 211, 77, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, 42, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffd34d';
     ctx.fillText(state.message, W / 2, H * 0.52);
     ctx.restore();
   }
@@ -810,7 +931,29 @@ export function createRenderer(canvas) {
   function draw(state, screen, best, selectedMission, nextRing) {
     resize();
     time += 1 / 60;
+    // Per-frame projection constants for project().
+    const headingRad = (state.heading * Math.PI) / 180;
+    projCache = {
+      headingRad,
+      pitchRad: (state.pitch * Math.PI) / 180,
+      cosH: Math.cos(headingRad),
+      sinH: Math.sin(headingRad),
+      camH: Math.max(state.altitude * FT_TO_M, 3),
+      f: focal(),
+      hy: horizonY(state),
+    };
     ctx.clearRect(0, 0, W, H);
+    // Sky-over-ground base for the whole canvas: the world layer below is
+    // counter-rotated by the bank, and its corners would otherwise show the
+    // page's dark background as wedges. The gradient is sky above the horizon
+    // and field below it, so any uncovered corner still reads as the world.
+    const base = ctx.createLinearGradient(0, 0, 0, H);
+    base.addColorStop(0, state.mission.sky.top);
+    base.addColorStop(0.42, state.mission.sky.low);
+    base.addColorStop(0.43, state.mission.ground.fieldA);
+    base.addColorStop(1, state.mission.ground.fieldC);
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, W, H);
     // World layer, counter-rotated by the bank so the horizon tilts.
     ctx.save();
     ctx.translate(W / 2, H * 0.55);

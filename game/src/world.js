@@ -101,7 +101,7 @@ export function createWorld(missionIndex) {
 
   function flash(message) {
     state.message = message;
-    state.messageTime = 2.2;
+    state.messageTime = 3.5;
   }
 
   function crash(reason) {
